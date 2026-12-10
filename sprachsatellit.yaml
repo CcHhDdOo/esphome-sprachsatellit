@@ -1,0 +1,26 @@
+# Sprachsatellit – ESPHome-Gerät für Home Assistant Assist
+# Eine solche Datei je Gerät (Name und Schlüssel anpassen); alles Gemeinsame steht in
+# common/sprachassistent-basis.yaml. Board: ESP32-S3 N16R8, INMP441 + MAX98357A (siehe README).
+
+substitutions:
+  name: sprachsatellit
+  friendly_name: Sprachsatellit
+  # Empfindlichkeit "Okay Nabu" (Standard 0.97; höher = seltener Fehlauslöser)
+  wake_cutoff: "0.97"
+  # Zweites Aktivierungswort: eingebautes Modell (z. B. hey_jarvis) oder URL eines Community-Modells
+  wake2_model: https://raw.githubusercontent.com/TaterTotterson/microWakeWords/main/microWakeWords/hey_luna.json
+  wake2_cutoff: "0.95"
+  # Startstufen der Empfindlichkeits-Regler in HA (1 … 10), danach gilt der Wert aus HA
+  wake_stufe: "4"
+  wake2_stufe: "4"
+
+packages:
+  basis: !include common/sprachassistent-basis.yaml
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password

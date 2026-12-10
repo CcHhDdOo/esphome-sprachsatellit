@@ -1,0 +1,615 @@
+# Gemeinsamer Teil aller Sprachassistenten (ESP32-S3 N16R8, INMP441, MAX98357A)
+#
+# Eingebunden von sprachsatellit.yaml (eine Datei je Gerät).
+# Das Gerät setzt die substitutions name/friendly_name und eigene api:/ota:-Schlüssel.
+# Relative Pfade (components, sounds/...) gelten ab dem Ordner der Geräte-YAML.
+#
+# Pinbelegung (getestet mit tests/hw_test/hw_test.ino)
+#   INMP441:   SCK=GPIO4, WS=GPIO5, SD=GPIO16, L/R=GPIO6 (LOW = linker Kanal)
+#   MAX98357A: LRC=GPIO9, BCLK=GPIO10, DIN=GPIO11,
+#              GAIN=GPIO12 (Open-Drain: hochohmig = 9 dB, GND = 12 dB),
+#              SD=GPIO13 (HIGH = an; Modul hat keinen Pullup)
+#   VIN des Verstärkers: 5V-Pin (Lötbrücke "IN-OUT" geschlossen) +
+#              Elko 220 µF + Keramik 500 nF direkt an VIN/GND
+
+substitutions:
+  wake_cutoff: "0.97"   # Standard der Modelle; Gerät kann überschreiben
+  stop_bei_antwort: "true"
+  psram_speed: 80MHz
+  mic_gain: "8"   # +18 dB; neben lauten Quellen (Fernseher, anderer Lautsprecher) niedriger, sonst Übersteuerung
+  wake2_model: hey_jarvis
+  wake2_cutoff: ${wake_cutoff}
+  mic_channel: left
+  # Startstufen der Empfindlichkeits-Regler (1 = reagiert kaum ... 10 = sehr empfindlich),
+  # danach gilt der in HA eingestellte Wert (bleibt über Neustarts erhalten)
+  wake_stufe: "4"
+  wake_fenster: "5"
+  wake2_stufe: "4"   # Kanal, den das INMP441 liefert (L/R an GPIO6)
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  min_version: 2025.5.0
+  on_boot:
+    priority: -100
+    then:
+      - micro_wake_word.disable_model: stop_ww   # nur während Antworten/Timer aktiv
+
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+psram:
+  mode: octal
+  speed: ${psram_speed}
+
+logger:
+  hardware_uart: UART0   # Logs über den CH343-Port (der mit dem PC verbunden ist)
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${friendly_name} Fallback"
+    password: !secret fallback_password
+
+captive_portal:
+
+# --- Steuerpins -------------------------------------------------------------
+switch:
+  - platform: gpio
+    id: mic_lr
+    pin: GPIO6
+    restore_mode: ALWAYS_OFF   # L/R = LOW -> linker Kanal
+    internal: true
+  - platform: gpio
+    id: amp_enable
+    pin: GPIO13
+    restore_mode: ALWAYS_ON    # SD = HIGH -> Verstärker an
+    internal: true
+  # GAIN nie aktiv HIGH treiben: aus = hochohmig (9 dB), an = GND (12 dB)
+  - platform: gpio
+    name: "Verstärkung +3 dB"
+    id: amp_gain_boost
+    icon: mdi:volume-plus
+    pin:
+      number: GPIO12
+      inverted: true
+      mode:
+        output: true
+        open_drain: true
+    restore_mode: RESTORE_DEFAULT_OFF
+  # HA schaltet das ein, während der ANDERE Assistent verarbeitet/antwortet:
+  # dann hört dieses Gerät auf "Stopp" und meldet es (Event), HA bricht den anderen ab.
+  - platform: template
+    id: stopp_fremd
+    name: "Stopp für anderen Assistenten"
+    icon: mdi:hand-back-left
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    turn_on_action:
+      - micro_wake_word.enable_model: stop_ww
+      - micro_wake_word.start:
+    turn_off_action:
+      # nur ausschalten, wenn dieses Gerät nicht selbst gerade antwortet
+      - if:
+          condition:
+            and:
+              - not: voice_assistant.is_running
+              - not:
+                  media_player.is_announcing: player
+          then:
+            - micro_wake_word.disable_model: stop_ww
+            - micro_wake_word.start:
+
+  # Mikrofon aus (wie die Taste bei Alexa): Mikrofon liefert nur Stille, LED leuchtet schwach rot.
+  # Schalten: HA, BOOT-Taste, "Okay Nabu, Mikrofon aus" (wieder an nur per Taste/HA).
+  - platform: template
+    id: mic_aus
+    name: "Mikrofon aus"
+    icon: mdi:microphone-off
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    turn_on_action:
+      - microphone.mute: mic
+      - voice_assistant.stop:
+      - script.execute: led_ruhe
+    turn_off_action:
+      - microphone.unmute: mic
+      - script.execute: led_ruhe
+
+# BOOT-Taste (GPIO0) auf dem Board:
+#   läuft gerade etwas (Antwort, Timer, Wecker aus HA) -> beenden, wie "Stopp"
+#   sonst -> Mikrofon aus/an
+binary_sensor:
+  - platform: template
+    id: nicht_verstanden
+    name: "Nicht verstanden"
+    icon: mdi:help-circle
+  - platform: gpio
+    id: taste
+    name: "Taste"
+    icon: mdi:gesture-tap-button
+    pin:
+      number: GPIO0
+      inverted: true
+      ignore_strapping_warning: true
+      mode:
+        input: true
+        pullup: true
+    filters:
+      - delayed_on: 30ms
+    on_press:
+      - if:
+          condition:
+            or:
+              - voice_assistant.is_running
+              - media_player.is_announcing: player
+              - switch.is_on: stopp_fremd   # HA hört gerade auf "Stopp" (Wecker, anderer Assistent)
+          then:
+            - voice_assistant.stop:
+            - media_player.stop:
+                id: player
+                announcement: true
+            - event.trigger:
+                id: stopp_gehoert
+                event_type: stopp
+          else:
+            - switch.toggle: mic_aus
+
+# Von HA gedrückt, wenn der andere Assistent "Stopp" gehört hat
+button:
+  # Zuhören per Knopf in HA, wie nach dem Aktivierungswort
+  - platform: template
+    name: "Zuhören Okay Nabu"
+    icon: mdi:microphone-message
+    on_press:
+      - script.execute: {id: zuhoeren, wort: "Okay Nabu"}
+  - platform: template
+    name: "Zuhören Hey Luna"
+    icon: mdi:robot
+    on_press:
+      - script.execute: {id: zuhoeren, wort: "hey_luna"}
+  - platform: template
+    name: "Abbrechen"
+    icon: mdi:stop-circle
+    on_press:
+      - voice_assistant.stop:
+      - media_player.stop:
+          id: player
+          announcement: true
+      - script.execute: led_ruhe
+      - delay: 500ms
+      - micro_wake_word.start:
+
+event:
+  - platform: template
+    id: stopp_gehoert
+    name: "Stopp gehört"
+    icon: mdi:hand-back-left
+    event_types:
+      - stopp
+
+# --- Status-LED -------------------------------------------------------------
+# RGB-LED auf dem Board, nur während einer Anfrage an:
+#   schwach rot (dauerhaft) = Mikrofon aus
+#   weiß (3 s) = nach dem Einschalten fertig geladen und mit HA verbunden
+#   blau = hört zu, gelb = verarbeitet, grün = Antwort, rot = nicht verstanden/Fehler
+light:
+  - platform: esp32_rmt_led_strip
+    id: status_led
+    internal: true   # keine HA-Entität, sonst schaltet "alle Lichter aus" sie mit
+    pin: GPIO48
+    num_leds: 1
+    chipset: WS2812
+    rgb_order: GRB
+    default_transition_length: 0s
+    restore_mode: ALWAYS_OFF
+
+# Nach dem Einschalten nur einmal "bereit" zeigen (nicht bei jedem HA-Neustart)
+globals:
+  - id: bereit_gezeigt
+    type: bool
+    restore_value: false
+    initial_value: "false"
+
+script:
+  # Ruhezustand der LED: aus, oder schwach rot solange das Mikrofon aus ist
+  - id: led_ruhe
+    mode: restart
+    then:
+      - if:
+          condition:
+            switch.is_on: mic_aus
+          then:
+            - light.turn_on: {id: status_led, red: 100%, green: 0%, blue: 0%, brightness: 15%}
+          else:
+            - light.turn_off: status_led
+  # Bereit-Anzeige: 3 s weiß, sobald HA verbunden ist und das Aktivierungswort läuft
+  - id: led_bereit
+    mode: single
+    then:
+      - light.turn_on: {id: status_led, red: 100%, green: 100%, blue: 100%, brightness: 40%}
+      - delay: 3s
+      - if:
+          condition:
+            not: voice_assistant.is_running
+          then:
+            - script.execute: led_ruhe
+  # Rot bleibt 2 s an, damit man es auch aus der Entfernung sieht
+  - id: led_fehler
+    mode: restart
+    then:
+      - light.turn_on: {id: status_led, red: 100%, green: 0%, blue: 0%, brightness: 60%}
+      - script.execute: nicht_verstanden_melden
+      - delay: 2s
+      - script.execute: led_ruhe
+  # Zuhören ohne Aktivierungswort (Knopf in HA), gleicher Ablauf wie on_wake_word_detected
+  - id: zuhoeren
+    mode: single
+    parameters:
+      wort: string
+    then:
+      - if:
+          condition:
+            or:
+              - voice_assistant.is_running:
+              - switch.is_on: mic_aus
+          then:
+            - logger.log: "Zuhören per Knopf ignoriert (läuft schon oder Mikro aus)"
+          else:
+            - script.stop: led_fehler
+            - light.turn_on: {id: status_led, red: 0%, green: 0%, blue: 100%, brightness: 60%}
+            - mixer_speaker.apply_ducking:
+                id: media_mix
+                decibel_reduction: 25
+                duration: 0.2s
+            - lambda: id(va).reset_conversation_id();
+            - voice_assistant.start:
+                wake_word: !lambda return wort;
+  # für HA: "Nicht verstanden" 6 s lang an (Dashboard-Anzeige)
+  - id: nicht_verstanden_melden
+    mode: restart
+    then:
+      - binary_sensor.template.publish: {id: nicht_verstanden, state: ON}
+      - delay: 6s
+      - binary_sensor.template.publish: {id: nicht_verstanden, state: OFF}
+
+# --- Audio ------------------------------------------------------------------
+i2s_audio:
+  - id: i2s_mic
+    i2s_bclk_pin: GPIO4
+    i2s_lrclk_pin: GPIO5
+  - id: i2s_spk
+    i2s_bclk_pin: GPIO10
+    i2s_lrclk_pin: GPIO9
+
+# Lokale Kopie des ESPHome-i2s_audio-Treibers mit einer einzigen Änderung:
+# Hochpass des Mikrofons bei ca. 80 Hz statt 2,5 Hz (gegen Grummeln unter 50 Hz).
+# Bei einem ESPHome-Update neu kopieren und die Zeile dc_filter_shift wieder anpassen.
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [i2s_audio]
+
+microphone:
+  - platform: i2s_audio
+    id: mic
+    i2s_audio_id: i2s_mic
+    i2s_din_pin: GPIO16
+    adc_type: external
+    pdm: false
+    channel: ${mic_channel}
+    sample_rate: 16000
+    bits_per_sample: 32bit
+    correct_dc_offset: true   # INMP441 hat deutlichen Gleichanteil
+
+speaker:
+  - platform: i2s_audio
+    id: spk_hw
+    i2s_audio_id: i2s_spk
+    i2s_dout_pin: GPIO11
+    dac_type: external
+    channel: mono
+    # 48 kHz für Musik (vorher 16 kHz = Telefonqualität); Sprache/Töne werden hochgerechnet
+    sample_rate: 48000
+    bits_per_sample: 16bit
+  # Mischpult: Sprachausgabe, Medien und Signaltöne teilen sich den Verstärker
+  - platform: mixer
+    id: mixer_spk
+    output_speaker: spk_hw
+    num_channels: 1
+    source_speakers:
+      - id: announcement_mix
+        timeout: never
+      - id: media_mix
+        timeout: never
+  # Quellen auf die 48 kHz des Verstärkers umrechnen
+  - platform: resampler
+    id: announcement_spk
+    output_speaker: announcement_mix
+  - platform: resampler
+    id: media_spk
+    output_speaker: media_mix
+
+# Lautstärke über HA regelbar, auch per Sprache ("Stell die Lautstärke auf 80 Prozent").
+# Lautsprecher-Messung: bis ~75-85 % sauber, darüber hörbare Verzerrung
+media_player:
+  - platform: speaker
+    name: None
+    id: player
+    volume_increment: 0.1
+    # ESPHome verteilt 0-100 % linear auf -49..0 dB (80 % wären -9,8 dB).
+    # volume_min 0.6 -> nutzbarer Bereich -19,6..0 dB, 80 % = -3,9 dB, Schritt 2 dB
+    volume_min: 0.6
+    volume_max: 1.0
+    announcement_pipeline:
+      speaker: announcement_spk
+      # WAV statt FLAC: Ein Testgerät stürzte am 30.11. beim Empfangen gestreamter FLAC-Antworten
+      # (Jarvis/Sonnet) ab (Heap-Korruption in lwip/esp_http_client). WAV braucht keinen Decoder.
+      format: WAV
+      num_channels: 1
+      sample_rate: 16000
+    media_pipeline:
+      speaker: media_spk
+      format: FLAC
+      num_channels: 1
+      sample_rate: 48000
+    # Signaltöne über den Media-Player statt rtttl: rtttl setzt bei jedem Ton die
+    # gemeinsame Verstärker-Lautstärke auf seinen gain-Wert (40 % = -29 dB) und
+    # ließ die folgenden Antworten leise. Erzeugt mit sounds/make_sounds.py.
+    files:
+      - id: ton_zuhoeren
+        file: sounds/zuhoeren.wav
+      - id: ton_fertig
+        file: sounds/fertig.wav
+      - id: ton_timer
+        file: sounds/timer.wav
+      - id: ton_nochmal
+        file: sounds/nochmal.wav
+
+# --- Aktivierungswort -------------------------------------------------------
+# Empfindlichkeit in HA regelbar (Schieberegler 1-10), wirkt sofort.
+# Stufe -> Schwelle (probability_cutoff, 0-255): 1=254 (0.996) 2=253 (0.995) 3=250 (0.98)
+# 4=247 (0.97, Standard der Modelle) 5=243 6=238 7=230 (0.90) 8=217 (0.85) 9=204 (0.80) 10=191 (0.75)
+number:
+  - platform: template
+    id: empf_nabu
+    name: "Empfindlichkeit Okay Nabu"
+    icon: mdi:tune-vertical
+    min_value: 1
+    max_value: 10
+    step: 1
+    mode: slider
+    optimistic: true
+    restore_value: true
+    initial_value: ${wake_stufe}
+    on_value:
+      - lambda: |-
+          static const uint8_t t[] = {254, 253, 250, 247, 243, 238, 230, 217, 204, 191};
+          int i = std::max(1, std::min(10, (int) lroundf(x))) - 1;
+          id(nabu_ww)->set_probability_cutoff(t[i]);
+          ESP_LOGI("empf", "Okay Nabu: Stufe %d -> Schwelle %u", i + 1, t[i]);
+  - platform: template
+    id: empf_wake2
+    name: "Empfindlichkeit zweites Wort"
+    icon: mdi:tune-vertical
+    min_value: 1
+    max_value: 10
+    step: 1
+    mode: slider
+    optimistic: true
+    restore_value: true
+    initial_value: ${wake2_stufe}
+    on_value:
+      - lambda: |-
+          static const uint8_t t[] = {254, 253, 250, 247, 243, 238, 230, 217, 204, 191};
+          int i = std::max(1, std::min(10, (int) lroundf(x))) - 1;
+          id(wake2_ww)->set_probability_cutoff(t[i]);
+          ESP_LOGI("empf", "Zweites Wort: Stufe %d -> Schwelle %u", i + 1, t[i]);
+
+micro_wake_word:
+  id: mww
+  microphone:
+    microphone: mic
+    # 8 = +18 dB. Sprache in 1,5 m kam mit 4 zu leise an; höher = mehr Fehlauslöser
+    gain_factor: ${mic_gain}
+  models:
+    # Empfindlichkeit: kleiner = empfindlicher (mehr Fehlauslöser). Standard der Modelle 0.97,
+    # In lauten Räumen (Fernseher) wake_cutoff im Gerät niedriger setzen.
+    - model: okay_nabu
+      id: nabu_ww
+      probability_cutoff: ${wake_cutoff}
+      # 10 statt 5: Wort muss doppelt so lange durchgehend erkannt werden (gegen Musik)
+      sliding_window_size: ${wake_fenster}
+    # zweites Wort (KI-Pipeline): Standard Hey Jarvis, Gerät kann z. B. Hey Luna setzen
+    - model: ${wake2_model}
+      id: wake2_ww
+      probability_cutoff: ${wake2_cutoff}
+      sliding_window_size: ${wake_fenster}
+    # "Stopp" bricht eine laufende Antwort oder einen klingelnden Timer ab.
+    # Nur währenddessen aktiv, damit es sonst nichts auslöst.
+    - model: https://github.com/kahrendt/microWakeWord/releases/download/stop/stop.json
+      id: stop_ww
+      internal: true
+  # Spracherkennung: Aktivierungswort zählt nur, wenn gerade jemand spricht
+  # (gegen Fehlstarts durch Musik, obwohl Schwelle schon 254/255)
+  vad:
+  on_wake_word_detected:
+    - if:
+        condition:
+          lambda: return wake_word == "Stop";
+        then:
+          - voice_assistant.stop:
+          - media_player.stop:
+              id: player
+              announcement: true
+          - micro_wake_word.disable_model: stop_ww
+          - script.execute: led_ruhe
+          # an HA melden: dort bricht eine Automation auch den anderen Assistenten ab
+          - event.trigger:
+              id: stopp_gehoert
+              event_type: stopp
+          # Nach einer Erkennung bleibt micro_wake_word gestoppt. Hört dieses Gerät "Stopp"
+          # für den ANDEREN Assistenten (selbst nicht aktiv), startet es sonst nie wieder.
+          - delay: 500ms
+          - if:
+              condition:
+                not: voice_assistant.is_running
+              then:
+                - micro_wake_word.start:
+        else:
+          # sofort sichtbar: Aktivierungswort erkannt
+          - script.stop: led_fehler
+          - light.turn_on: {id: status_led, red: 0%, green: 0%, blue: 100%, brightness: 60%}
+          # laufende Musik leiser, damit der Befehl verstanden wird
+          - mixer_speaker.apply_ducking:
+              id: media_mix
+              decibel_reduction: 25
+              duration: 0.2s
+          # Anderes Aktivierungswort = neue Unterhaltung. Sonst geht "Okay Nabu" nach einer
+          # Rückfrage des zweiten Agenten noch an diesen (HA hält den Agenten je Unterhaltung fest).
+          - lambda: |-
+              static std::string letztes_wort;
+              if (wake_word != letztes_wort) {
+                id(va).reset_conversation_id();
+                letztes_wort = wake_word;
+              }
+          - voice_assistant.start:
+              wake_word: !lambda return wake_word;
+
+# --- Assist -----------------------------------------------------------------
+text_sensor:
+  - platform: template
+    id: zuletzt_verstanden
+    name: "Zuletzt verstanden"
+    icon: mdi:ear-hearing
+
+# Rohpegel des Mikrofons (ohne Verstärkung) zum Einstellen von gain_factor
+sensor:
+  - platform: sound_level
+    passive: true
+    measurement_duration: 1s
+    microphone:
+      microphone: mic
+    peak:
+      name: "Mikrofon Spitze"
+    rms:
+      name: "Mikrofon Pegel"
+
+voice_assistant:
+  id: va
+  micro_wake_word: mww
+  microphone:
+    microphone: mic
+    # 8 = +18 dB. Gemessene Sprachspitzen roh ca. -22 dBFS -> rund -4 dBFS.
+    # 16 brachte im Vergleich mit echter Sprache nichts und liegt am Übersteuern.
+    gain_factor: ${mic_gain}
+  media_player: player
+  noise_suppression_level: 2
+  auto_gain: 31dBFS
+  # Signaltöne: aufsteigend = ab jetzt sprechen, absteigend = Aufnahme beendet
+  on_listening:
+    # auch bei Rückfragen des Agenten, wo das Mikrofon ohne Aktivierungswort wieder aufgeht
+    - script.stop: led_fehler
+    - light.turn_on: {id: status_led, red: 0%, green: 0%, blue: 100%, brightness: 60%}
+    - media_player.speaker.play_on_device_media_file:
+        media_file: ton_zuhoeren
+        announcement: true
+    # NICHT "Stopp" beim Zuhören aktivieren: das Stop-Modell (cutoff 0.5) löste am 30.11.
+    # mitten in längeren Fragen aus und brach sie ab.
+  on_stt_vad_end:
+    - light.turn_on: {id: status_led, red: 100%, green: 70%, blue: 0%, brightness: 60%}
+    - media_player.speaker.play_on_device_media_file:
+        media_file: ton_fertig
+        announcement: true
+  # Für "was hast du verstanden?": letzten erkannten Text merken (die Frage selbst nicht)
+  on_stt_end:
+    - if:
+        condition:
+          lambda: 'return x.find("verstanden") == std::string::npos;'
+        then:
+          - text_sensor.template.publish:
+              id: zuletzt_verstanden
+              state: !lambda "return x;"
+  # Während der Antwort auf "Stopp" hören
+  on_tts_start:
+    # stop_bei_antwort: Ein Testgerät stürzte mit 3 aktiven Wake-Modellen + Antwort-Download ab (Test 30.11.)
+    - if:
+        condition:
+          lambda: 'return ${stop_bei_antwort};'
+        then:
+          - micro_wake_word.enable_model: stop_ww
+          - micro_wake_word.start:
+    # "Signalton Wiederholen" ist das Codewort für "nicht verstanden" (kurz.yaml)
+    - if:
+        condition:
+          lambda: 'return x.find("Signalton Wiederholen") != std::string::npos;'
+        then:
+          - script.execute: led_fehler
+        else:
+          - light.turn_on: {id: status_led, red: 0%, green: 100%, blue: 0%, brightness: 60%}
+  on_client_connected:
+    - micro_wake_word.start:
+    - if:
+        condition:
+          lambda: 'return !id(bereit_gezeigt);'
+        then:
+          - globals.set: {id: bereit_gezeigt, value: "true"}
+          - script.execute: led_bereit
+  on_client_disconnected:
+    - voice_assistant.stop:
+    - micro_wake_word.stop:
+  on_end:
+    - wait_until:
+        not:
+          voice_assistant.is_running:
+    # Antwort fertig gespielt -> "Stopp" wieder aus
+    - wait_until:
+        not:
+          media_player.is_announcing: player
+    - micro_wake_word.disable_model: stop_ww
+    - micro_wake_word.start:
+    # LED aus, außer das Fehler-Rot läuft noch (das schaltet sich selbst ab)
+    - if:
+        condition:
+          not:
+            script.is_running: led_fehler
+        then:
+          - script.execute: led_ruhe
+    # Musik wieder auf normale Lautstärke
+    - mixer_speaker.apply_ducking:
+        id: media_mix
+        decibel_reduction: 0
+        duration: 1s
+  on_error:
+    - logger.log:
+        format: "Assist-Fehler: %s"
+        args: ["message.c_str()"]
+    - script.execute: led_fehler
+    - if:
+        condition:
+          lambda: 'return code == "stt-no-text-recognized";'
+        then:
+          - text_sensor.template.publish:
+              id: zuletzt_verstanden
+              state: ""
+    # z. B. "stt-no-text-recognized": tiefer Ton = bitte wiederholen
+    - media_player.speaker.play_on_device_media_file:
+        media_file: ton_nochmal
+        announcement: true
+  # Timer: HA bietet Timer-Befehle nur an, wenn das Gerät sie melden kann
+  on_timer_finished:
+    - micro_wake_word.enable_model: stop_ww
+    - media_player.speaker.play_on_device_media_file:
+        media_file: ton_timer
+        announcement: true
+    - wait_until:
+        not:
+          media_player.is_announcing: player
+    - micro_wake_word.disable_model: stop_ww
+  on_timer_started:
+    - logger.log: "Timer gestartet"
