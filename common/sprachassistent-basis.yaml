@@ -25,6 +25,10 @@ substitutions:
   wake_stufe: "4"
   wake_fenster: "5"
   wake2_stufe: "4"   # Kanal, den das INMP441 liefert (L/R an GPIO6)
+  # CO2-Warnung (LED blinkt gelb > 1000 ppm, rot > 1500 ppm): Entity-IDs in HA.
+  # Gibt es nur einen Sensor, beide gleich setzen; fehlt er, bleibt die LED einfach aus.
+  co2_sensor: sensor.co2
+  co2_sensor_2: sensor.co2
 
 esphome:
   name: ${name}
@@ -120,6 +124,23 @@ switch:
       - microphone.unmute: mic
       - script.execute: led_ruhe
 
+  # CO2-Warnung per LED-Blinken ein/aus (z. B. nachts)
+  - platform: template
+    id: co2_anzeige
+    name: "CO2-Warnung"
+    icon: mdi:molecule-co2
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    turn_off_action:
+      - if:
+          condition:
+            and:
+              - lambda: 'return id(co2_blink_an);'
+              - not: voice_assistant.is_running
+          then:
+            - globals.set: {id: co2_blink_an, value: "false"}
+            - script.execute: led_ruhe
+
 # BOOT-Taste (GPIO0) auf dem Board:
 #   läuft gerade etwas (Antwort, Timer, Wecker aus HA) -> beenden, wie "Stopp"
 #   sonst -> Mikrofon aus/an
@@ -197,6 +218,7 @@ event:
 #   schwach rot (dauerhaft) = Mikrofon aus
 #   weiß (3 s) = nach dem Einschalten fertig geladen und mit HA verbunden
 #   blau = hört zu, gelb = verarbeitet, grün = Antwort, rot = nicht verstanden/Fehler
+#   gelb blinkend = CO2 über 1000 ppm, rot blinkend = über 1500 ppm (nur im Ruhezustand)
 light:
   - platform: esp32_rmt_led_strip
     id: status_led
@@ -214,8 +236,45 @@ globals:
     type: bool
     restore_value: false
     initial_value: "false"
+  # CO2-Warnstufe: 0 = gut, 1 = über 1000 ppm (gelb), 2 = über 1500 ppm (rot)
+  - id: co2_stufe
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: co2_blink_an
+    type: bool
+    restore_value: false
+    initial_value: "false"
 
 script:
+  # CO2-Wert aus HA auswerten (SwitchBot Meter Pro CO2, Bluetooth + Cloud; der höhere gültige zählt).
+  # 50 ppm Abstand beim Zurückschalten, damit es um die Grenze nicht hin und her springt.
+  - id: co2_auswerten
+    mode: queued
+    then:
+      - lambda: |-
+          float a = id(co2_ble).state, b = id(co2_cloud).state;
+          float w = NAN;
+          if (!std::isnan(a)) w = a;
+          if (!std::isnan(b) && (std::isnan(w) || b > w)) w = b;
+          int alt = id(co2_stufe), neu = alt;
+          if (std::isnan(w)) neu = 0;
+          else if (w > 1500 || (alt == 2 && w >= 1450)) neu = 2;
+          else if (w > 1000 || (alt >= 1 && w >= 950)) neu = 1;
+          else neu = 0;
+          if (neu != alt) ESP_LOGI("co2", "CO2 %.0f ppm -> Stufe %d", w, neu);
+          id(co2_stufe) = neu;
+      # Warnung vorbei -> LED in den normalen Ruhezustand
+      - if:
+          condition:
+            and:
+              - lambda: 'return id(co2_stufe) == 0 && id(co2_blink_an);'
+              - not: voice_assistant.is_running
+              - not: {script.is_running: led_fehler}
+              - not: {script.is_running: led_bereit}
+          then:
+            - globals.set: {id: co2_blink_an, value: "false"}
+            - script.execute: led_ruhe
   # Ruhezustand der LED: aus, oder schwach rot solange das Mikrofon aus ist
   - id: led_ruhe
     mode: restart
@@ -276,6 +335,36 @@ script:
       - binary_sensor.template.publish: {id: nicht_verstanden, state: ON}
       - delay: 6s
       - binary_sensor.template.publish: {id: nicht_verstanden, state: OFF}
+
+# CO2-Blinken: 1 s an, 1 s aus, nur wenn gerade keine Anfrage/Antwort/Anzeige läuft.
+# In der Aus-Phase zeigt led_ruhe den normalen Ruhezustand (aus bzw. schwach rot bei Mikro aus).
+interval:
+  - interval: 1s
+    then:
+      - if:
+          condition:
+            and:
+              - lambda: 'return id(co2_stufe) > 0;'
+              - switch.is_on: co2_anzeige
+              - not: voice_assistant.is_running
+              - not: {script.is_running: led_fehler}
+              - not: {script.is_running: led_bereit}
+              - not: {media_player.is_announcing: player}
+          then:
+            - lambda: 'id(co2_blink_an) = !id(co2_blink_an);'
+            - if:
+                condition:
+                  lambda: 'return id(co2_blink_an);'
+                then:
+                  - if:
+                      condition:
+                        lambda: 'return id(co2_stufe) >= 2;'
+                      then:
+                        - light.turn_on: {id: status_led, red: 100%, green: 0%, blue: 0%, brightness: 60%}
+                      else:
+                        - light.turn_on: {id: status_led, red: 100%, green: 70%, blue: 0%, brightness: 60%}
+                else:
+                  - script.execute: led_ruhe
 
 # --- Audio ------------------------------------------------------------------
 i2s_audio:
@@ -499,6 +588,19 @@ sensor:
       name: "Mikrofon Spitze"
     rms:
       name: "Mikrofon Pegel"
+  # CO2 aus HA (z. B. SwitchBot Meter Pro CO2, einmal per Bluetooth, einmal per Cloud)
+  - platform: homeassistant
+    id: co2_ble
+    entity_id: ${co2_sensor}
+    internal: true
+    on_value:
+      - script.execute: co2_auswerten
+  - platform: homeassistant
+    id: co2_cloud
+    entity_id: ${co2_sensor_2}
+    internal: true
+    on_value:
+      - script.execute: co2_auswerten
 
 voice_assistant:
   id: va
